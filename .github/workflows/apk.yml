@@ -190,6 +190,8 @@ jobs:
           import android.content.Intent;
           import android.content.IntentFilter;
           import android.media.AudioAttributes;
+          import android.media.AudioFormat;
+          import android.media.AudioTrack;
           import android.media.MediaPlayer;
           import android.media.RingtoneManager;
           import android.media.VolumeProvider;
@@ -200,11 +202,12 @@ jobs:
           import android.os.Handler;
           import android.os.Looper;
           import android.os.PowerManager;
+          import android.os.SystemClock;
           import android.os.VibrationEffect;
           import android.os.Vibrator;
 
           /** Tono de llamada por el volumen de alarma, con vibracion. Usar solo en el hilo principal.
-           *  Se calla con cualquier boton de volumen, tambien con la pantalla apagada. */
+           *  Se calla con los botones de volumen, o con el de encendido si la pantalla estaba apagada. */
           class Tone {
             static volatile boolean on;
             static Runnable after;
@@ -213,6 +216,9 @@ jobs:
             private static Vibrator vib;
             private static MediaSession keys;
             private static BroadcastReceiver volume;
+            private static AudioTrack silence;
+            private static boolean dark;
+            private static long since;
             private static final Handler H = new Handler(Looper.getMainLooper());
             private static final Runnable STOP = Tone::stop;
             private static final Runnable LISTEN = Tone::listen;
@@ -222,6 +228,8 @@ jobs:
               stop();
               app = c.getApplicationContext();
               on = true;
+              since = SystemClock.elapsedRealtime();
+              dark = !app.getSystemService(PowerManager.class).isInteractive();
               AudioAttributes alarm = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
                   .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build();
               int[] types = {RingtoneManager.TYPE_RINGTONE, RingtoneManager.TYPE_ALARM, RingtoneManager.TYPE_NOTIFICATION};
@@ -247,6 +255,19 @@ jobs:
             }
 
             private static void listen() {
+              // Con la pantalla apagada Android solo atiende el volumen si hay audio multimedia activo: pista muda.
+              try {
+                int n = 16000;
+                silence = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                    .setAudioFormat(new AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(16000)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                    .setTransferMode(AudioTrack.MODE_STATIC).setBufferSizeInBytes(n * 2).build();
+                silence.write(new short[n], 0, n);
+                silence.setLoopPoints(0, n, -1);
+                silence.play();
+              } catch (RuntimeException e) { /* quedan los otros metodos */ }
               try {
                 keys = new MediaSession(app, "alarma");
                 keys.setPlaybackState(new PlaybackState.Builder().setState(PlaybackState.STATE_PLAYING, 0, 1).build());
@@ -256,9 +277,14 @@ jobs:
                 keys.setActive(true);
               } catch (RuntimeException e) { /* queda el otro metodo */ }
               volume = new BroadcastReceiver() {
-                @Override public void onReceive(Context c, Intent i) { H.post(STOP); }
+                @Override public void onReceive(Context c, Intent i) {
+                  boolean screen = Intent.ACTION_SCREEN_ON.equals(i.getAction());
+                  // los primeros 3 s no cuentan: la notificacion misma puede encender la pantalla
+                  if (!screen || dark && SystemClock.elapsedRealtime() - since > 3000) H.post(STOP);
+                }
               };
               IntentFilter f = new IntentFilter("android.media.VOLUME_CHANGED_ACTION");
+              f.addAction(Intent.ACTION_SCREEN_ON);
               if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(volume, f, Context.RECEIVER_NOT_EXPORTED);
               else app.registerReceiver(volume, f);
             }
@@ -269,6 +295,7 @@ jobs:
               on = false;
               if (mp != null) { mp.release(); mp = null; }
               if (vib != null) { vib.cancel(); vib = null; }
+              if (silence != null) { silence.release(); silence = null; }
               if (keys != null) { keys.release(); keys = null; }
               if (volume != null) { app.unregisterReceiver(volume); volume = null; }
               if (after != null) { Runnable r = after; after = null; r.run(); }
@@ -376,7 +403,7 @@ jobs:
               Tone.after = () -> nm().cancel(2);
               PendingIntent off = PendingIntent.getService(this, 2, new Intent(this, Svc.class).setAction("hush"), PendingIntent.FLAG_IMMUTABLE);
               nm().notify(2, new Notification.Builder(this, "goal").setSmallIcon(R.drawable.ic).setContentTitle("Meta cumplida")
-                  .setContentText(text() + ". Sigue corriendo. Volumen: callar.").setContentIntent(open()).setDeleteIntent(off).setAutoCancel(true)
+                  .setContentText(text() + ". Sigue corriendo. Baja el volumen para callar.").setContentIntent(open()).setDeleteIntent(off).setAutoCancel(true)
                   .setVisibility(Notification.VISIBILITY_PUBLIC).setCategory(Notification.CATEGORY_ALARM)
                   .addAction(new Notification.Action.Builder(null, "Detener alarma", off).build()).build());
             }
@@ -524,7 +551,7 @@ jobs:
               @JavascriptInterface public void go() { runOnUiThread(Main.this::go); }
               @JavascriptInterface public void pause() { runOnUiThread(() -> Svc.send(Main.this, "pause")); }
               @JavascriptInterface public void clear() { runOnUiThread(() -> Svc.send(Main.this, "clear")); }
-              @JavascriptInterface public void hush() { runOnUiThread(() -> Svc.send(Main.this, "hush")); }
+              @JavascriptInterface public void hush() { runOnUiThread(Tone::stop); }
               @JavascriptInterface public void test() { runOnUiThread(() -> { if (Tone.on) Tone.stop(); else Tone.play(getApplicationContext(), 10000); }); }
               @JavascriptInterface public void goal(double km) {
                 Svc.T.setGoal(km * 1000);
@@ -634,7 +661,7 @@ jobs:
           </main>
           <section class="hist"><div><h2>Mis carreras</h2><div id="list"></div></div></section>
           <div id="win" role="alertdialog" aria-label="Meta cumplida" hidden>
-            <strong>Meta cumplida</strong><p>El tiempo sigue corriendo. Presiona un botón de volumen o toca aquí para callar la alarma.</p>
+            <strong>Meta cumplida</strong><p>El tiempo sigue corriendo. Para callar la alarma, baja el volumen o toca aquí.</p>
             <button id="hush">Detener alarma</button>
           </div>
           <script src="leaflet.js"></script>
