@@ -1,0 +1,707 @@
+name: APK Mi carrera
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: AndroidManifest.xml
+        run: |
+          mkdir -p $(dirname AndroidManifest.xml)
+          cat > AndroidManifest.xml <<'FIN_ARCHIVO'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="mc.app">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+            <uses-feature android:name="android.hardware.location.gps" android:required="true"/>
+            <application android:label="Mi carrera" android:icon="@mipmap/icon" android:allowBackup="true"
+                android:theme="@android:style/Theme.Material.Light.NoActionBar">
+              <activity android:name=".Main" android:exported="true" android:launchMode="singleTask" android:screenOrientation="portrait"
+                  android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Svc" android:exported="false" android:foregroundServiceType="location"/>
+            </application>
+          </manifest>
+          FIN_ARCHIVO
+      - name: res/drawable/ic.xml
+        run: |
+          mkdir -p $(dirname res/drawable/ic.xml)
+          cat > res/drawable/ic.xml <<'FIN_ARCHIVO'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:strokeColor="#FFFFFF" android:strokeWidth="8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M34,74 L48,54 L60,62 L74,36"/>
+            <path android:fillColor="#FFFFFF" android:pathData="M74,26 a10,10 0 1,0 0.1,0 z"/>
+          </vector>
+          FIN_ARCHIVO
+      - name: res/mipmap-anydpi-v26/icon.xml
+        run: |
+          mkdir -p $(dirname res/mipmap-anydpi-v26/icon.xml)
+          cat > res/mipmap-anydpi-v26/icon.xml <<'FIN_ARCHIVO'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+            <background android:drawable="@android:color/holo_red_dark"/>
+            <foreground android:drawable="@drawable/ic"/>
+          </adaptive-icon>
+          FIN_ARCHIVO
+      - name: src/mc/app/Track.java
+        run: |
+          mkdir -p $(dirname src/mc/app/Track.java)
+          cat > src/mc/app/Track.java <<'FIN_ARCHIVO'
+          package mc.app;
+
+          import java.util.ArrayDeque;
+          import java.util.Locale;
+
+          /** Estado y calculo de la carrera. Distancias en metros, tiempos en ms. */
+          class Track {
+            String st = "idle";
+            double dist, goal = 5000, speed, lat, lng, acc = -1;
+            long base, t0, began, fixAt;
+            boolean hit, hasPos;
+            int n;
+            final StringBuilder segs = new StringBuilder(); // [[lat,lng],...],[[...]]
+            private double pLat, pLng;
+            private long pT;
+            private boolean open;
+            private final ArrayDeque<double[]> recent = new ArrayDeque<>();
+
+            synchronized long ms(long now) { return base + (st.equals("run") ? now - t0 : 0); }
+
+            synchronized void go(long now, long wall) {
+              if (st.equals("run")) return;
+              if (st.equals("idle")) { dist = 0; base = 0; segs.setLength(0); hit = false; began = wall; n++; }
+              st = "run"; t0 = now; open = false; recent.clear(); speed = 0;
+            }
+
+            synchronized void pause(long now) { if (st.equals("run")) { base = ms(now); st = "pause"; open = false; speed = 0; } }
+
+            synchronized void clear() { st = "idle"; dist = 0; base = 0; segs.setLength(0); hit = false; open = false; speed = 0; n++; }
+
+            synchronized void setGoal(double m) { goal = m; if (dist < goal) hit = false; }
+
+            static double metres(double a, double b, double c, double d) {
+              double r = Math.PI / 180, x = Math.sin((c - a) * r / 2), y = Math.sin((d - b) * r / 2);
+              return 12742000 * Math.asin(Math.sqrt(x * x + Math.cos(a * r) * Math.cos(c * r) * y * y));
+            }
+
+            /** Devuelve true una sola vez: al cumplir la meta. sp en m/s, o negativo si no hay. */
+            synchronized boolean add(double la, double ln, double ac, double sp, long t) {
+              lat = la; lng = ln; acc = ac; fixAt = t; hasPos = true;
+              if (!st.equals("run") || ac > 35) return false;
+              recent.add(new double[]{la, ln, t});
+              while (t - recent.peek()[2] > 8000) recent.poll();
+              double[] o = recent.peek();
+              if (sp >= 0) speed = sp * 3.6;
+              else if (t - o[2] > 2000) speed = metres(o[0], o[1], la, ln) / (t - o[2]) * 3600;
+              if (speed < 1) speed = 0;
+              if (!open) { put(la, ln, t, true); return goalNow(); }
+              double d = metres(pLat, pLng, la, ln), s = (t - pT) / 1000.0;
+              if (d < Math.max(4, Math.min(ac * .5, 12))) return false; // temblor estando quieto
+              if (s <= 0 || d / s > 12) return false;                   // salto imposible
+              dist += d;
+              put(la, ln, t, false);
+              return goalNow();
+            }
+
+            synchronized boolean goalNow() {
+              if (hit || !st.equals("run") || dist < goal) return false;
+              return hit = true;
+            }
+
+            private void put(double la, double ln, long t, boolean start) {
+              String p = String.format(Locale.US, "[%.6f,%.6f]", la, ln);
+              if (start) segs.append(segs.length() > 0 ? "," : "").append("[").append(p).append("]");
+              else { segs.setLength(segs.length() - 1); segs.append(",").append(p).append("]"); }
+              pLat = la; pLng = ln; pT = t; open = true; n++;
+            }
+
+            synchronized String route() { return "[" + segs + "]"; }
+
+            synchronized String json(long now, boolean ring, String msg) {
+              return String.format(Locale.US,
+                "{\"st\":\"%s\",\"dist\":%.1f,\"goal\":%.1f,\"ms\":%d,\"speed\":%.2f,\"acc\":%.0f,\"age\":%d,\"lat\":%.6f,\"lng\":%.6f,\"pos\":%b,\"hit\":%b,\"n\":%d,\"began\":%d,\"ring\":%b,\"msg\":\"%s\"}",
+                st, dist, goal, ms(now), speed, acc, fixAt == 0 ? -1 : now - fixAt, lat, lng, hasPos, hit, n, began, ring, msg);
+            }
+
+            synchronized String dump(long now) {
+              return st + "\n" + dist + "\n" + goal + "\n" + ms(now) + "\n" + began + "\n" + hit + "\n" + segs;
+            }
+
+            /** Una carrera cortada vuelve en pausa. */
+            synchronized void restore(String s) {
+              String[] a = s.split("\n", 7);
+              if (a.length < 7) return;
+              goal = Double.parseDouble(a[2]);
+              if (a[0].equals("idle")) return;
+              dist = Double.parseDouble(a[1]); base = Long.parseLong(a[3]); began = Long.parseLong(a[4]);
+              hit = Boolean.parseBoolean(a[5]); segs.setLength(0); segs.append(a[6]); st = "pause"; n++;
+            }
+          }
+          FIN_ARCHIVO
+      - name: src/mc/app/Store.java
+        run: |
+          mkdir -p $(dirname src/mc/app/Store.java)
+          cat > src/mc/app/Store.java <<'FIN_ARCHIVO'
+          package mc.app;
+
+          import android.content.Context;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+
+          /** Archivos privados de la app, escritos completos o no escritos. */
+          class Store {
+            static synchronized boolean put(Context c, String name, String text) {
+              File tmp = new File(c.getFilesDir(), name + ".tmp");
+              try (FileOutputStream o = new FileOutputStream(tmp)) {
+                o.write(text.getBytes(StandardCharsets.UTF_8));
+                o.getFD().sync();
+              } catch (Exception e) { return false; }
+              return tmp.renameTo(new File(c.getFilesDir(), name));
+            }
+
+            static synchronized String get(Context c, String name, String def) {
+              try { return new String(Files.readAllBytes(new File(c.getFilesDir(), name).toPath()), StandardCharsets.UTF_8); }
+              catch (Exception e) { return def; }
+            }
+          }
+          FIN_ARCHIVO
+      - name: src/mc/app/Tone.java
+        run: |
+          mkdir -p $(dirname src/mc/app/Tone.java)
+          cat > src/mc/app/Tone.java <<'FIN_ARCHIVO'
+          package mc.app;
+
+          import android.content.Context;
+          import android.media.AudioAttributes;
+          import android.media.MediaPlayer;
+          import android.media.RingtoneManager;
+          import android.net.Uri;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+
+          /** Tono de llamada del celular, por el volumen de alarma. Usar solo en el hilo principal. */
+          class Tone {
+            static volatile boolean on;
+            private static MediaPlayer mp;
+            private static Vibrator vib;
+            private static final Handler H = new Handler(Looper.getMainLooper());
+            private static final Runnable STOP = Tone::stop;
+
+            static void play(Context c, long ms) {
+              stop();
+              on = true;
+              int[] types = {RingtoneManager.TYPE_RINGTONE, RingtoneManager.TYPE_ALARM, RingtoneManager.TYPE_NOTIFICATION};
+              for (int t : types) {
+                Uri u = RingtoneManager.getActualDefaultRingtoneUri(c, t);
+                if (u == null) continue;
+                MediaPlayer m = new MediaPlayer();
+                try {
+                  m.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
+                      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+                  m.setWakeMode(c, PowerManager.PARTIAL_WAKE_LOCK);
+                  m.setDataSource(c, u);
+                  m.setLooping(true);
+                  m.prepare();
+                  m.start();
+                  mp = m;
+                  break;
+                } catch (Exception e) { m.release(); }
+              }
+              vib = c.getSystemService(Vibrator.class);
+              if (vib != null) vib.vibrate(VibrationEffect.createWaveform(new long[]{0, 600, 300}, 0));
+              H.postDelayed(STOP, ms);
+            }
+
+            static void stop() {
+              H.removeCallbacks(STOP);
+              on = false;
+              if (mp != null) { mp.release(); mp = null; }
+              if (vib != null) { vib.cancel(); vib = null; }
+            }
+          }
+          FIN_ARCHIVO
+      - name: src/mc/app/Svc.java
+        run: |
+          mkdir -p $(dirname src/mc/app/Svc.java)
+          cat > src/mc/app/Svc.java <<'FIN_ARCHIVO'
+          package mc.app;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.location.Location;
+          import android.location.LocationListener;
+          import android.location.LocationManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import android.os.SystemClock;
+          import java.util.Locale;
+
+          /** Mide la carrera aunque la pantalla este apagada. */
+          public class Svc extends Service implements LocationListener {
+            static final Track T = new Track();
+            static volatile String msg = "";
+            private final Handler h = new Handler(Looper.getMainLooper());
+            private PowerManager.WakeLock lock;
+            private boolean listening;
+
+            private final Runnable tick = new Runnable() {
+              public void run() {
+                Store.put(Svc.this, "run.txt", T.dump(now()));
+                nm().notify(1, note());
+                h.postDelayed(this, 5000);
+              }
+            };
+
+            static long now() { return SystemClock.elapsedRealtime(); }
+            private NotificationManager nm() { return getSystemService(NotificationManager.class); }
+
+            static void send(Context c, String action) {
+              Intent i = new Intent(c, Svc.class).setAction(action);
+              if (action.equals("go")) c.startForegroundService(i); else c.startService(i);
+            }
+
+            @Override public void onCreate() {
+              super.onCreate();
+              nm().createNotificationChannel(new NotificationChannel("run", "Carrera en curso", NotificationManager.IMPORTANCE_LOW));
+              NotificationChannel g = new NotificationChannel("goal", "Meta cumplida", NotificationManager.IMPORTANCE_HIGH);
+              g.setSound(null, null);
+              g.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+              nm().createNotificationChannel(g);
+              lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "micarrera:gps");
+              lock.setReferenceCounted(false);
+            }
+
+            @Override public int onStartCommand(Intent i, int flags, int id) {
+              String a = i == null || i.getAction() == null ? "" : i.getAction();
+              if (a.equals("go")) go();
+              else if (a.equals("pause")) { T.pause(now()); idle(); nm().notify(1, note()); }
+              else if (a.equals("goal")) { if (T.goalNow()) reached(); }
+              else if (a.equals("hush")) { Tone.stop(); nm().cancel(2); }
+              else if (a.equals("clear")) {
+                Tone.stop(); nm().cancel(2); T.clear(); idle();
+                stopForeground(STOP_FOREGROUND_REMOVE); stopSelf();
+              }
+              return START_NOT_STICKY;
+            }
+
+            private void go() {
+              try {
+                if (Build.VERSION.SDK_INT >= 29) startForeground(1, note(), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+                else startForeground(1, note());
+                if (!listening) {
+                  getSystemService(LocationManager.class).requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, this, Looper.getMainLooper());
+                  listening = true;
+                }
+              } catch (RuntimeException e) { msg = "No pude activar el GPS. Revisa el permiso de ubicación."; idle(); stopSelf(); return; }
+              msg = "";
+              lock.acquire(12 * 3600 * 1000L);
+              T.go(now(), System.currentTimeMillis());
+              h.removeCallbacks(tick); h.post(tick);
+            }
+
+            private void idle() {
+              h.removeCallbacks(tick);
+              if (listening) { getSystemService(LocationManager.class).removeUpdates(this); listening = false; }
+              if (lock.isHeld()) lock.release();
+              Store.put(this, "run.txt", T.dump(now()));
+            }
+
+            private void reached() {
+              Tone.play(this, 60000);
+              PendingIntent off = PendingIntent.getService(this, 2, new Intent(this, Svc.class).setAction("hush"), PendingIntent.FLAG_IMMUTABLE);
+              nm().notify(2, new Notification.Builder(this, "goal").setSmallIcon(R.drawable.ic).setContentTitle("Meta cumplida")
+                  .setContentText(text()).setContentIntent(open()).setDeleteIntent(off).setAutoCancel(true)
+                  .setVisibility(Notification.VISIBILITY_PUBLIC).setCategory(Notification.CATEGORY_ALARM)
+                  .addAction(new Notification.Action.Builder(null, "Detener tono", off).build()).build());
+            }
+
+            private PendingIntent open() {
+              return PendingIntent.getActivity(this, 1, new Intent(this, Main.class), PendingIntent.FLAG_IMMUTABLE);
+            }
+
+            private String text() {
+              long s = T.ms(now()) / 1000;
+              return String.format(new Locale("es"), "%.2f km en %d:%02d:%02d", T.dist / 1000, s / 3600, s / 60 % 60, s % 60);
+            }
+
+            private Notification note() {
+              return new Notification.Builder(this, "run").setSmallIcon(R.drawable.ic).setOngoing(true).setOnlyAlertOnce(true)
+                  .setContentTitle(T.st.equals("pause") ? "Carrera en pausa" : "Carrera en curso").setContentText(text())
+                  .setVisibility(Notification.VISIBILITY_PUBLIC).setContentIntent(open()).build();
+            }
+
+            @Override public void onLocationChanged(Location l) {
+              if (T.add(l.getLatitude(), l.getLongitude(), l.hasAccuracy() ? l.getAccuracy() : 99,
+                  l.hasSpeed() ? l.getSpeed() : -1, l.getElapsedRealtimeNanos() / 1000000)) reached();
+            }
+            @Override public void onStatusChanged(String p, int s, Bundle b) {}
+            @Override public void onProviderEnabled(String p) { msg = ""; }
+            @Override public void onProviderDisabled(String p) { msg = "El GPS está apagado. Enciende la ubicación."; }
+            @Override public IBinder onBind(Intent i) { return null; }
+            @Override public void onDestroy() { idle(); super.onDestroy(); }
+          }
+          FIN_ARCHIVO
+      - name: src/mc/app/Main.java
+        run: |
+          mkdir -p $(dirname src/mc/app/Main.java)
+          cat > src/mc/app/Main.java <<'FIN_ARCHIVO'
+          package mc.app;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.location.Location;
+          import android.location.LocationManager;
+          import android.net.Uri;
+          import android.net.http.HttpResponseCache;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.PowerManager;
+          import android.provider.Settings;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import java.io.ByteArrayInputStream;
+          import java.io.File;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.ArrayList;
+          import java.util.HashMap;
+
+          public class Main extends Activity {
+            private static boolean restored;
+            private WebView web;
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              if (!restored) { restored = true; try { Svc.T.restore(Store.get(this, "run.txt", "")); } catch (RuntimeException e) { /* archivo danado */ } }
+              try { HttpResponseCache.install(new File(getCacheDir(), "mapa"), 80L << 20); } catch (Exception e) { /* sin cache */ }
+              getWindow().setStatusBarColor(0xFF7D2414);
+              getWindow().setNavigationBarColor(0xFF7D2414);
+              getWindow().getDecorView().setSystemUiVisibility(0);
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.addJavascriptInterface(new Api(), "App");
+              web.setWebViewClient(new WebViewClient() {
+                @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                  return "tile.openstreetmap.org".equals(r.getUrl().getHost()) ? tile(r.getUrl().toString()) : null;
+                }
+                @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                  try { startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl())); } catch (RuntimeException e) { /* sin navegador */ }
+                  return true;
+                }
+              });
+              setContentView(web);
+              web.loadUrl("file:///android_asset/index.html");
+              if (fine()) lastPlace();
+            }
+
+            /** OpenStreetMap exige que cada app se identifique. */
+            private WebResourceResponse tile(String u) {
+              try {
+                HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
+                c.setRequestProperty("User-Agent", "MiCarrera/1.0 (app personal Android)");
+                c.setConnectTimeout(10000); c.setReadTimeout(10000);
+                if (c.getResponseCode() == 200) return new WebResourceResponse("image/png", null, c.getInputStream());
+              } catch (Exception e) { /* sin internet */ }
+              return new WebResourceResponse("image/png", null, 404, "Sin mapa", new HashMap<>(), new ByteArrayInputStream(new byte[0]));
+            }
+
+            private boolean fine() { return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED; }
+
+            private void lastPlace() {
+              try {
+                Location l = getSystemService(LocationManager.class).getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                if (l != null && !Svc.T.hasPos) { Svc.T.lat = l.getLatitude(); Svc.T.lng = l.getLongitude(); Svc.T.hasPos = true; }
+              } catch (RuntimeException e) { /* sin GPS */ }
+            }
+
+            private void go() {
+              if (!fine()) {
+                ArrayList<String> p = new ArrayList<>();
+                p.add(Manifest.permission.ACCESS_FINE_LOCATION); p.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+                if (Build.VERSION.SDK_INT >= 33) p.add(Manifest.permission.POST_NOTIFICATIONS);
+                requestPermissions(p.toArray(new String[0]), 1);
+                return;
+              }
+              if (!getSystemService(LocationManager.class).isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                Svc.msg = "El GPS está apagado. Enciende la ubicación.";
+                startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+                return;
+              }
+              Svc.send(this, "go");
+            }
+
+            @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) {
+              if (fine()) go();
+              else Svc.msg = "Falta el permiso. Ajustes > Aplicaciones > Mi carrera > Ubicación: permitir y usar ubicación precisa.";
+            }
+
+            private boolean freeBattery() { return getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName()); }
+
+            @Override protected void onPause() { super.onPause(); HttpResponseCache c = HttpResponseCache.getInstalled(); if (c != null) c.flush(); }
+            @Override protected void onDestroy() { web.destroy(); super.onDestroy(); }
+
+            public class Api {
+              @JavascriptInterface public String state() { return Svc.T.json(Svc.now(), Tone.on, Svc.msg); }
+              @JavascriptInterface public String route() { return Svc.T.route(); }
+              @JavascriptInterface public void go() { runOnUiThread(Main.this::go); }
+              @JavascriptInterface public void pause() { runOnUiThread(() -> Svc.send(Main.this, "pause")); }
+              @JavascriptInterface public void clear() { runOnUiThread(() -> Svc.send(Main.this, "clear")); }
+              @JavascriptInterface public void hush() { runOnUiThread(() -> Svc.send(Main.this, "hush")); }
+              @JavascriptInterface public void test() { runOnUiThread(() -> { if (Tone.on) Tone.stop(); else Tone.play(getApplicationContext(), 5000); }); }
+              @JavascriptInterface public void goal(double km) {
+                Svc.T.setGoal(km * 1000);
+                Store.put(Main.this, "run.txt", Svc.T.dump(Svc.now()));
+                runOnUiThread(() -> { if (Svc.T.st.equals("run")) Svc.send(Main.this, "goal"); });
+              }
+              @JavascriptInterface public String hist() { return Store.get(Main.this, "hist.json", "[]"); }
+              @JavascriptInterface public boolean setHist(String s) { return Store.put(Main.this, "hist.json", s); }
+              @JavascriptInterface public boolean freeBattery() { return Main.this.freeBattery(); }
+              @JavascriptInterface public void battery() {
+                runOnUiThread(() -> {
+                  try { startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()))); }
+                  catch (RuntimeException e) { startActivity(new Intent(Settings.ACTION_SETTINGS)); }
+                });
+              }
+            }
+          }
+          FIN_ARCHIVO
+      - name: assets/index.html
+        run: |
+          mkdir -p $(dirname assets/index.html)
+          cat > assets/index.html <<'FIN_ARCHIVO'
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+          <meta charset="utf-8">
+          <title>Mi carrera</title>
+          <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+          <link rel="stylesheet" href="leaflet.css">
+          <style>
+          :root{--track:#a93420;--deep:#7d2414;--line:#fff;--ink:#241310;--soft:#f6e9e4;--go:#ffd23f;color-scheme:light}
+          *{box-sizing:border-box;min-width:0}
+          body{margin:0;background:var(--track);color:var(--line);font:500 16px/1.45 sans-serif;overflow-x:clip}
+          button,input{font:inherit;color:inherit}
+          button{min-height:48px;border:0;border-radius:10px;padding:0 16px;font-weight:600;cursor:pointer;background:var(--deep);color:#fff}
+          button:focus-visible,input:focus-visible{outline:3px solid var(--go);outline-offset:2px}
+          h2{font:700 26px/1.1 sans-serif-condensed,sans-serif;margin:0 0 12px}
+          [hidden]{display:none!important}
+          #map{height:42vh;height:42dvh;min-height:240px;background:#e8e2da;color:var(--ink);z-index:0}
+          #gps{padding:9px 16px;background:var(--deep);font-size:15px}
+          main{max-width:640px;margin:auto;padding:14px 16px calc(24px + env(safe-area-inset-bottom))}
+          .top{display:flex;justify-content:space-between;gap:12px;font-size:15px}
+          .big{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 16px;margin:8px 0 14px}
+          .big div{border-top:2px solid #ffffff80;padding-top:6px}
+          .big b{display:block;font:700 clamp(42px,13vw,64px)/1 sans-serif-condensed,sans-serif;font-variant-numeric:tabular-nums;white-space:nowrap}
+          .big.s b{font-size:30px}
+          .bar{height:14px;border-radius:7px;background:var(--deep);overflow:hidden}
+          .bar i{display:block;height:100%;width:0;background:var(--go)}
+          .goal{display:flex;gap:8px;align-items:center;margin:10px 0;flex-wrap:wrap}
+          .goal label{font-weight:600}
+          .goal input{width:92px;height:48px;border:0;border-radius:10px;background:#fff;color:var(--ink);font-size:22px;font-weight:600;text-align:center}
+          .goal button{padding:0 13px}
+          .act{display:flex;gap:10px;margin:14px 0}
+          .act button{flex:1;min-height:62px;font-size:21px}
+          .act .go{background:var(--go);color:var(--ink)}
+          .act .end{background:#fff;color:var(--track)}
+          .hist{background:#fff;color:var(--ink)}
+          .hist>div{max-width:640px;margin:auto;padding:22px 16px calc(30px + env(safe-area-inset-bottom))}
+          .row{display:flex;gap:8px;align-items:center;border-top:1px solid #dcc6be;padding:8px 0}
+          .row .see{flex:1;background:none;color:var(--ink);text-align:left;padding:6px 0;font-weight:500}
+          .row .see b{display:block;font-size:19px}
+          .row .del{background:var(--soft);color:var(--track)}
+          #win{position:fixed;inset:0;z-index:2000;background:var(--go);color:var(--ink);display:flex;flex-direction:column;justify-content:center;gap:14px;padding:24px}
+          #win strong{font:700 clamp(48px,16vw,84px)/.95 sans-serif-condensed,sans-serif}
+          #win p{margin:0;font-size:20px}
+          #win button{min-height:64px;font-size:21px}
+          #win .alt{background:#fff;color:var(--ink)}
+          </style>
+          </head>
+          <body>
+          <div id="map" aria-label="Mapa del recorrido"></div>
+          <div id="gps" role="status"></div>
+          <main>
+            <div class="top"><span id="date"></span><span id="clock"></span></div>
+            <div class="big">
+              <div><b id="dist">0,00</b>km recorridos</div>
+              <div><b id="time">00:00</b>tiempo</div>
+            </div>
+            <div class="big s">
+              <div><b id="speed">0,0</b>km/h ahora</div>
+              <div><b id="avg">0,0</b>km/h promedio</div>
+            </div>
+            <div class="bar"><i id="fill"></i></div>
+            <div id="left" style="margin-top:6px"></div>
+            <div class="goal">
+              <label for="goal">Meta en km</label>
+              <input id="goal" inputmode="decimal" autocomplete="off" value="5">
+              <button data-km="3">3</button><button data-km="5">5</button><button data-km="10">10</button>
+              <button id="test">Probar tono</button>
+            </div>
+            <button id="bat" style="width:100%" hidden>Permitir medir con pantalla apagada</button>
+            <div class="act">
+              <button id="go" class="go">Iniciar</button>
+              <button id="end" class="end" hidden>Terminar</button>
+            </div>
+          </main>
+          <section class="hist"><div><h2>Mis carreras</h2><div id="list"></div></div></section>
+          <div id="win" role="alertdialog" aria-label="Meta cumplida" hidden>
+            <strong>Meta cumplida</strong><p id="wintxt"></p>
+            <button id="hush">Detener tono y seguir corriendo</button>
+            <button id="winend" class="alt">Terminar y guardar</button>
+          </div>
+          <script src="leaflet.js"></script>
+          <script>
+          {
+          const $ = id => document.getElementById(id);
+          const num = (n, d) => n.toFixed(d).replace('.', ',');
+          const hms = ms => { const s = Math.floor(ms / 1000), p = n => String(n).padStart(2, '0');
+            return (s >= 3600 ? Math.floor(s / 3600) + ':' : '') + p(Math.floor(s / 60) % 60) + ':' + p(s % 60); };
+          const kmh = (m, ms) => ms > 0 ? m / ms * 3600 : 0;
+          let hist; try { hist = JSON.parse(App.hist()); } catch { hist = []; }
+          let s = JSON.parse(App.state()), seen = -1, follow = true, dot, ring, hushed = s.hit, note = '', viewing = false;
+
+          const map = L.map('map').setView([-1.8, -78.5], 6);
+          L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' }).addTo(map);
+          const line = L.polyline([], { color: '#a93420', weight: 6 }).addTo(map);
+          map.on('dragstart', () => { follow = false; setTimeout(() => follow = true, 15000); });
+          function show(segs) { line.setLatLngs(segs); if (segs.flat().length > 1) map.fitBounds(line.getBounds(), { padding: [24, 24] }); }
+          function here() {
+            if (!s.pos) return;
+            const p = [s.lat, s.lng], r = Math.max(0, s.acc);
+            if (!dot) {
+              ring = L.circle(p, { radius: r, weight: 0, fillColor: '#1668c7', fillOpacity: .15 }).addTo(map);
+              dot = L.circleMarker(p, { radius: 8, color: '#fff', weight: 3, fillColor: '#1668c7', fillOpacity: 1 }).addTo(map);
+              map.setView(p, 17);
+            }
+            dot.setLatLng(p); ring.setLatLng(p); ring.setRadius(r);
+            if (follow && s.st === 'run') map.setView(p, Math.max(map.getZoom(), 15), { animate: false });
+          }
+          function status() {
+            if (s.msg) return s.msg;
+            if (s.st === 'pause') return 'Carrera en pausa. Toca Continuar o Terminar.';
+            if (s.st === 'idle') return note || 'Toca Iniciar. Puedes apagar la pantalla mientras corres.';
+            if (s.age < 0 || s.age > 10000) return 'Buscando señal GPS… Sal a cielo abierto.';
+            if (s.acc > 35) return `Señal GPS débil (±${s.acc} m).`;
+            return `GPS activo, precisión ±${s.acc} m. Puedes apagar la pantalla.`;
+          }
+          function paint() {
+            s = JSON.parse(App.state());
+            const rest = s.goal - s.dist, now = new Date();
+            if (s.st === 'run') { viewing = false; note = ''; }
+            if (s.n !== seen && !viewing) { seen = s.n; line.setLatLngs(JSON.parse(App.route())); }
+            here();
+            $('gps').textContent = status();
+            $('date').textContent = now.toLocaleDateString('es-EC', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+            $('clock').textContent = now.toLocaleTimeString('es-EC', { hour: '2-digit', minute: '2-digit' });
+            $('dist').textContent = num(s.dist / 1000, 2); $('time').textContent = hms(s.ms);
+            $('speed').textContent = num(s.st === 'run' && s.age >= 0 && s.age < 8000 ? s.speed : 0, 1);
+            $('avg').textContent = num(kmh(s.dist, s.ms), 1);
+            $('fill').style.width = Math.min(100, s.dist / s.goal * 100) + '%';
+            $('left').textContent = rest > 0 ? `Faltan ${num(rest / 1000, 2)} km` : 'Meta cumplida';
+            $('go').textContent = { idle: 'Iniciar', run: 'Pausar', pause: 'Continuar' }[s.st];
+            $('end').hidden = s.st === 'idle';
+            $('bat').hidden = App.freeBattery();
+            $('test').textContent = s.ring ? 'Parar tono' : 'Probar tono';
+            if (!s.hit) hushed = false;
+            if (s.hit && !hushed && $('win').hidden) {
+              $('wintxt').textContent = `${num(s.dist / 1000, 2)} km en ${hms(s.ms)}, a ${num(kmh(s.dist, s.ms), 1)} km/h de promedio.`;
+              $('win').hidden = false;
+            }
+          }
+          function finish() {
+            s = JSON.parse(App.state());
+            const segs = JSON.parse(App.route()), h = [{ at: s.began, dist: s.dist, ms: s.ms, segs }, ...hist];
+            $('win').hidden = true; hushed = true;
+            if (!App.setHist(JSON.stringify(h))) { App.hush(); if (s.st === 'run') App.pause(); $('left').textContent = 'No se pudo guardar. Libera espacio y toca Terminar otra vez.'; return; }
+            hist = h; viewing = true; note = 'Carrera guardada en Mis carreras.';
+            App.clear(); show(segs); list();
+          }
+          $('go').onclick = () => { if (s.st === 'run') App.pause(); else { follow = true; App.go(); } };
+          $('end').onclick = finish; $('winend').onclick = finish;
+          $('hush').onclick = () => { App.hush(); hushed = true; $('win').hidden = true; };
+          $('test').onclick = () => App.test();
+          $('bat').onclick = () => App.battery();
+          const goalText = () => $('goal').value = String(+(s.goal / 1000).toFixed(2)).replace('.', ',');
+          function setGoal(v) { const n = parseFloat(String(v).replace(',', '.')); if (n > 0 && n <= 500) App.goal(n); paint(); goalText(); }
+          $('goal').onchange = e => setGoal(e.target.value);
+          document.querySelectorAll('[data-km]').forEach(b => b.onclick = () => setGoal(b.dataset.km));
+          function list() {
+            const box = $('list'); box.replaceChildren();
+            if (!hist.length) box.textContent = 'Aún no hay carreras. Al tocar Terminar se guardan aquí, en este celular.';
+            hist.forEach((r, i) => {
+              const row = document.createElement('div'), see = document.createElement('button'), del = document.createElement('button'), b = document.createElement('b');
+              row.className = 'row'; see.className = 'see'; del.className = 'del';
+              b.textContent = `${num(r.dist / 1000, 2)} km en ${hms(r.ms)}`;
+              see.append(b, `${new Date(r.at).toLocaleString('es-EC', { dateStyle: 'medium', timeStyle: 'short' })}, ${num(kmh(r.dist, r.ms), 1)} km/h`);
+              see.onclick = () => { if (s.st !== 'idle') return; viewing = true; show(r.segs); scrollTo(0, 0); };
+              del.textContent = 'Borrar';
+              del.onclick = () => { if (del.textContent === 'Borrar') { del.textContent = '¿Seguro?'; setTimeout(() => del.textContent = 'Borrar', 3000); return; }
+                hist.splice(i, 1); App.setHist(JSON.stringify(hist)); list(); };
+              row.append(see, del); box.append(row);
+            });
+          }
+          goalText(); list(); paint();
+          setInterval(paint, 1000);
+          }
+          </script>
+          </body>
+          </html>
+          FIN_ARCHIVO
+      - name: Compilar
+        run: |
+          set -eux
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          (yes || true) | "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          BT="$SDK/build-tools/35.0.0"; JAR="$SDK/platforms/android-35/android.jar"
+          L=https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4
+          curl -fsSL --retry 3 $L/leaflet.min.js -o assets/leaflet.js
+          curl -fsSL --retry 3 $L/leaflet.min.css -o assets/leaflet.css
+          mkdir -p out/cls gen
+          "$BT/aapt2" compile --dir res -o out/res.zip
+          "$BT/aapt2" link -I "$JAR" --manifest AndroidManifest.xml -A assets --java gen --min-sdk-version 26 --target-sdk-version 34 --version-code 1 --version-name 1.0 -o out/a.apk out/res.zip
+          javac -encoding UTF-8 -source 11 -target 11 -cp "$JAR" -d out/cls $(find src gen -name '*.java')
+          "$BT/d8" --release --min-api 26 --lib "$JAR" --output out $(find out/cls -name '*.class')
+          (cd out && zip -q a.apk classes.dex)
+          "$BT/zipalign" -f 4 out/a.apk out/b.apk
+          keytool -genkeypair -keystore out/k.jks -storepass micarrera -keypass micarrera -alias k -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Mi carrera"
+          "$BT/apksigner" sign --ks out/k.jks --ks-pass pass:micarrera --out MiCarrera.apk out/b.apk
+          "$BT/apksigner" verify MiCarrera.apk
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete apk -y --cleanup-tag || true
+          gh release create apk MiCarrera.apk --target "$GITHUB_SHA" --title "Mi carrera" --notes "Descarga MiCarrera.apk"
