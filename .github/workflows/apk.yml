@@ -51,7 +51,7 @@ jobs:
           mkdir -p $(dirname res/mipmap-anydpi-v26/icon.xml)
           cat > res/mipmap-anydpi-v26/icon.xml <<'FIN_ARCHIVO'
           <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-            <background android:drawable="@android:color/holo_red_dark"/>
+            <background android:drawable="@android:color/black"/>
             <foreground android:drawable="@drawable/ic"/>
           </adaptive-icon>
           FIN_ARCHIVO
@@ -185,38 +185,54 @@ jobs:
           cat > src/mc/app/Tone.java <<'FIN_ARCHIVO'
           package mc.app;
 
+          import android.content.BroadcastReceiver;
           import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
           import android.media.AudioAttributes;
           import android.media.MediaPlayer;
           import android.media.RingtoneManager;
+          import android.media.VolumeProvider;
+          import android.media.session.MediaSession;
+          import android.media.session.PlaybackState;
           import android.net.Uri;
+          import android.os.Build;
           import android.os.Handler;
           import android.os.Looper;
           import android.os.PowerManager;
           import android.os.VibrationEffect;
           import android.os.Vibrator;
 
-          /** Tono de llamada del celular, por el volumen de alarma. Usar solo en el hilo principal. */
+          /** Tono de llamada por el volumen de alarma, con vibracion. Usar solo en el hilo principal.
+           *  Se calla con cualquier boton de volumen, tambien con la pantalla apagada. */
           class Tone {
             static volatile boolean on;
+            static Runnable after;
+            private static Context app;
             private static MediaPlayer mp;
             private static Vibrator vib;
+            private static MediaSession keys;
+            private static BroadcastReceiver volume;
             private static final Handler H = new Handler(Looper.getMainLooper());
             private static final Runnable STOP = Tone::stop;
+            private static final Runnable LISTEN = Tone::listen;
 
+            /** ms = 0: suena hasta que la persona la detenga. */
             static void play(Context c, long ms) {
               stop();
+              app = c.getApplicationContext();
               on = true;
+              AudioAttributes alarm = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
+                  .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build();
               int[] types = {RingtoneManager.TYPE_RINGTONE, RingtoneManager.TYPE_ALARM, RingtoneManager.TYPE_NOTIFICATION};
               for (int t : types) {
-                Uri u = RingtoneManager.getActualDefaultRingtoneUri(c, t);
+                Uri u = RingtoneManager.getActualDefaultRingtoneUri(app, t);
                 if (u == null) continue;
                 MediaPlayer m = new MediaPlayer();
                 try {
-                  m.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
-                      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
-                  m.setWakeMode(c, PowerManager.PARTIAL_WAKE_LOCK);
-                  m.setDataSource(c, u);
+                  m.setAudioAttributes(alarm);
+                  m.setWakeMode(app, PowerManager.PARTIAL_WAKE_LOCK);
+                  m.setDataSource(app, u);
                   m.setLooping(true);
                   m.prepare();
                   m.start();
@@ -224,16 +240,38 @@ jobs:
                   break;
                 } catch (Exception e) { m.release(); }
               }
-              vib = c.getSystemService(Vibrator.class);
-              if (vib != null) vib.vibrate(VibrationEffect.createWaveform(new long[]{0, 600, 300}, 0));
-              H.postDelayed(STOP, ms);
+              vib = app.getSystemService(Vibrator.class);
+              if (vib != null) vib.vibrate(VibrationEffect.createWaveform(new long[]{0, 700, 300}, 0), alarm);
+              H.postDelayed(LISTEN, 700);
+              if (ms > 0) H.postDelayed(STOP, ms);
+            }
+
+            private static void listen() {
+              try {
+                keys = new MediaSession(app, "alarma");
+                keys.setPlaybackState(new PlaybackState.Builder().setState(PlaybackState.STATE_PLAYING, 0, 1).build());
+                keys.setPlaybackToRemote(new VolumeProvider(VolumeProvider.VOLUME_CONTROL_RELATIVE, 10, 5) {
+                  @Override public void onAdjustVolume(int dir) { if (dir != 0) H.post(STOP); }
+                });
+                keys.setActive(true);
+              } catch (RuntimeException e) { /* queda el otro metodo */ }
+              volume = new BroadcastReceiver() {
+                @Override public void onReceive(Context c, Intent i) { H.post(STOP); }
+              };
+              IntentFilter f = new IntentFilter("android.media.VOLUME_CHANGED_ACTION");
+              if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(volume, f, Context.RECEIVER_NOT_EXPORTED);
+              else app.registerReceiver(volume, f);
             }
 
             static void stop() {
               H.removeCallbacks(STOP);
+              H.removeCallbacks(LISTEN);
               on = false;
               if (mp != null) { mp.release(); mp = null; }
               if (vib != null) { vib.cancel(); vib = null; }
+              if (keys != null) { keys.release(); keys = null; }
+              if (volume != null) { app.unregisterReceiver(volume); volume = null; }
+              if (after != null) { Runnable r = after; after = null; r.run(); }
             }
           }
           FIN_ARCHIVO
@@ -334,12 +372,13 @@ jobs:
             }
 
             private void reached() {
-              Tone.play(this, 60000);
+              Tone.play(this, 0);
+              Tone.after = () -> nm().cancel(2);
               PendingIntent off = PendingIntent.getService(this, 2, new Intent(this, Svc.class).setAction("hush"), PendingIntent.FLAG_IMMUTABLE);
               nm().notify(2, new Notification.Builder(this, "goal").setSmallIcon(R.drawable.ic).setContentTitle("Meta cumplida")
-                  .setContentText(text()).setContentIntent(open()).setDeleteIntent(off).setAutoCancel(true)
+                  .setContentText(text() + ". Sigue corriendo. Volumen: callar.").setContentIntent(open()).setDeleteIntent(off).setAutoCancel(true)
                   .setVisibility(Notification.VISIBILITY_PUBLIC).setCategory(Notification.CATEGORY_ALARM)
-                  .addAction(new Notification.Action.Builder(null, "Detener tono", off).build()).build());
+                  .addAction(new Notification.Action.Builder(null, "Detener alarma", off).build()).build());
             }
 
             private PendingIntent open() {
@@ -386,6 +425,7 @@ jobs:
           import android.os.Bundle;
           import android.os.PowerManager;
           import android.provider.Settings;
+          import android.view.KeyEvent;
           import android.webkit.JavascriptInterface;
           import android.webkit.WebResourceRequest;
           import android.webkit.WebResourceResponse;
@@ -406,8 +446,8 @@ jobs:
               super.onCreate(b);
               if (!restored) { restored = true; try { Svc.T.restore(Store.get(this, "run.txt", "")); } catch (RuntimeException e) { /* archivo danado */ } }
               try { HttpResponseCache.install(new File(getCacheDir(), "mapa"), 80L << 20); } catch (Exception e) { /* sin cache */ }
-              getWindow().setStatusBarColor(0xFF7D2414);
-              getWindow().setNavigationBarColor(0xFF7D2414);
+              getWindow().setStatusBarColor(0xFF0B0B0B);
+              getWindow().setNavigationBarColor(0xFF0B0B0B);
               getWindow().getDecorView().setSystemUiVisibility(0);
               web = new WebView(this);
               web.getSettings().setJavaScriptEnabled(true);
@@ -467,6 +507,12 @@ jobs:
               else Svc.msg = "Falta el permiso. Ajustes > Aplicaciones > Mi carrera > Ubicación: permitir y usar ubicación precisa.";
             }
 
+            @Override public boolean dispatchKeyEvent(KeyEvent e) {
+              int k = e.getKeyCode();
+              if (Tone.on && (k == KeyEvent.KEYCODE_VOLUME_UP || k == KeyEvent.KEYCODE_VOLUME_DOWN)) { Tone.stop(); return true; }
+              return super.dispatchKeyEvent(e);
+            }
+
             private boolean freeBattery() { return getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName()); }
 
             @Override protected void onPause() { super.onPause(); HttpResponseCache c = HttpResponseCache.getInstalled(); if (c != null) c.flush(); }
@@ -479,7 +525,7 @@ jobs:
               @JavascriptInterface public void pause() { runOnUiThread(() -> Svc.send(Main.this, "pause")); }
               @JavascriptInterface public void clear() { runOnUiThread(() -> Svc.send(Main.this, "clear")); }
               @JavascriptInterface public void hush() { runOnUiThread(() -> Svc.send(Main.this, "hush")); }
-              @JavascriptInterface public void test() { runOnUiThread(() -> { if (Tone.on) Tone.stop(); else Tone.play(getApplicationContext(), 5000); }); }
+              @JavascriptInterface public void test() { runOnUiThread(() -> { if (Tone.on) Tone.stop(); else Tone.play(getApplicationContext(), 10000); }); }
               @JavascriptInterface public void goal(double km) {
                 Svc.T.setGoal(km * 1000);
                 Store.put(Main.this, "run.txt", Svc.T.dump(Svc.now()));
@@ -546,6 +592,17 @@ jobs:
           #win p{margin:0;font-size:20px}
           #win button{min-height:64px;font-size:21px}
           #win .alt{background:#fff;color:var(--ink)}
+
+          :root{--track:#0b0b0b;--deep:#2b2b2b;--ink:#fff;--soft:#2b2b2b;--go:#fff;color-scheme:dark}
+          #map{background:#1a1a1a}.leaflet-tile-pane{filter:invert(1) grayscale(1) brightness(.95) contrast(.9)}
+          .leaflet-container .leaflet-control-attribution,.leaflet-container .leaflet-bar a{background:#1c1c1c;color:#fff;border-color:#444}
+          .leaflet-container .leaflet-control-attribution a{color:#fff}
+          #gps{background:#1c1c1c}.big div{border-color:#5a5a5a}.bar i{background:#bdbdbd}
+          .goal input{background:#1c1c1c;color:#fff;border:1px solid #6b6b6b}
+          .act .go{background:#6a6a6a;color:#fff}.act .end{background:#2b2b2b;color:#fff;border:1px solid #6b6b6b}
+          .hist{background:#161616;color:#fff}.row{border-color:#3a3a3a}.row .see,.row .del{color:#fff}
+          #win{inset:auto 0 0;background:#2b2b2b;color:#fff;border-top:3px solid #fff;padding:18px 16px 24px;gap:10px}
+          #win strong{font-size:40px}#win p{font-size:17px}#win button{background:#6a6a6a;color:#fff}
           </style>
           </head>
           <body>
@@ -577,9 +634,8 @@ jobs:
           </main>
           <section class="hist"><div><h2>Mis carreras</h2><div id="list"></div></div></section>
           <div id="win" role="alertdialog" aria-label="Meta cumplida" hidden>
-            <strong>Meta cumplida</strong><p id="wintxt"></p>
-            <button id="hush">Detener tono y seguir corriendo</button>
-            <button id="winend" class="alt">Terminar y guardar</button>
+            <strong>Meta cumplida</strong><p>El tiempo sigue corriendo. Presiona un botón de volumen o toca aquí para callar la alarma.</p>
+            <button id="hush">Detener alarma</button>
           </div>
           <script src="leaflet.js"></script>
           <script>
@@ -590,19 +646,19 @@ jobs:
             return (s >= 3600 ? Math.floor(s / 3600) + ':' : '') + p(Math.floor(s / 60) % 60) + ':' + p(s % 60); };
           const kmh = (m, ms) => ms > 0 ? m / ms * 3600 : 0;
           let hist; try { hist = JSON.parse(App.hist()); } catch { hist = []; }
-          let s = JSON.parse(App.state()), seen = -1, follow = true, dot, ring, hushed = s.hit, note = '', viewing = false;
+          let s = JSON.parse(App.state()), seen = -1, follow = true, dot, ring, note = '', viewing = false;
 
           const map = L.map('map').setView([-1.8, -78.5], 6);
           L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' }).addTo(map);
-          const line = L.polyline([], { color: '#a93420', weight: 6 }).addTo(map);
+          const line = L.polyline([], { color: '#fff', weight: 6 }).addTo(map);
           map.on('dragstart', () => { follow = false; setTimeout(() => follow = true, 15000); });
           function show(segs) { line.setLatLngs(segs); if (segs.flat().length > 1) map.fitBounds(line.getBounds(), { padding: [24, 24] }); }
           function here() {
             if (!s.pos) return;
             const p = [s.lat, s.lng], r = Math.max(0, s.acc);
             if (!dot) {
-              ring = L.circle(p, { radius: r, weight: 0, fillColor: '#1668c7', fillOpacity: .15 }).addTo(map);
-              dot = L.circleMarker(p, { radius: 8, color: '#fff', weight: 3, fillColor: '#1668c7', fillOpacity: 1 }).addTo(map);
+              ring = L.circle(p, { radius: r, weight: 0, fillColor: '#fff', fillOpacity: .15 }).addTo(map);
+              dot = L.circleMarker(p, { radius: 8, color: '#fff', weight: 4, fillColor: '#555', fillOpacity: 1 }).addTo(map);
               map.setView(p, 17);
             }
             dot.setLatLng(p); ring.setLatLng(p); ring.setRadius(r);
@@ -629,28 +685,24 @@ jobs:
             $('speed').textContent = num(s.st === 'run' && s.age >= 0 && s.age < 8000 ? s.speed : 0, 1);
             $('avg').textContent = num(kmh(s.dist, s.ms), 1);
             $('fill').style.width = Math.min(100, s.dist / s.goal * 100) + '%';
-            $('left').textContent = rest > 0 ? `Faltan ${num(rest / 1000, 2)} km` : 'Meta cumplida';
+            $('left').textContent = rest > 0 ? `Faltan ${num(rest / 1000, 2)} km` : `Meta cumplida. Llevas ${num(-rest / 1000, 2)} km extra`;
             $('go').textContent = { idle: 'Iniciar', run: 'Pausar', pause: 'Continuar' }[s.st];
             $('end').hidden = s.st === 'idle';
             $('bat').hidden = App.freeBattery();
             $('test').textContent = s.ring ? 'Parar tono' : 'Probar tono';
-            if (!s.hit) hushed = false;
-            if (s.hit && !hushed && $('win').hidden) {
-              $('wintxt').textContent = `${num(s.dist / 1000, 2)} km en ${hms(s.ms)}, a ${num(kmh(s.dist, s.ms), 1)} km/h de promedio.`;
-              $('win').hidden = false;
-            }
+            $('win').hidden = !(s.ring && s.hit);
           }
           function finish() {
             s = JSON.parse(App.state());
             const segs = JSON.parse(App.route()), h = [{ at: s.began, dist: s.dist, ms: s.ms, segs }, ...hist];
-            $('win').hidden = true; hushed = true;
+            $('win').hidden = true;
             if (!App.setHist(JSON.stringify(h))) { App.hush(); if (s.st === 'run') App.pause(); $('left').textContent = 'No se pudo guardar. Libera espacio y toca Terminar otra vez.'; return; }
             hist = h; viewing = true; note = 'Carrera guardada en Mis carreras.';
             App.clear(); show(segs); list();
           }
           $('go').onclick = () => { if (s.st === 'run') App.pause(); else { follow = true; App.go(); } };
-          $('end').onclick = finish; $('winend').onclick = finish;
-          $('hush').onclick = () => { App.hush(); hushed = true; $('win').hidden = true; };
+          $('end').onclick = finish;
+          $('hush').onclick = () => { App.hush(); $('win').hidden = true; };
           $('test').onclick = () => App.test();
           $('bat').onclick = () => App.battery();
           const goalText = () => $('goal').value = String(+(s.goal / 1000).toFixed(2)).replace('.', ',');
@@ -690,12 +742,12 @@ jobs:
           curl -fsSL --retry 3 $L/leaflet.min.css -o assets/leaflet.css
           mkdir -p out/cls gen
           "$BT/aapt2" compile --dir res -o out/res.zip
-          "$BT/aapt2" link -I "$JAR" --manifest AndroidManifest.xml -A assets --java gen --min-sdk-version 26 --target-sdk-version 34 --version-code 1 --version-name 1.0 -o out/a.apk out/res.zip
+          "$BT/aapt2" link -I "$JAR" --manifest AndroidManifest.xml -A assets --java gen --min-sdk-version 26 --target-sdk-version 34 --version-code "$GITHUB_RUN_NUMBER" --version-name "1.$GITHUB_RUN_NUMBER" -o out/a.apk out/res.zip
           javac -encoding UTF-8 -source 11 -target 11 -cp "$JAR" -d out/cls $(find src gen -name '*.java')
           "$BT/d8" --release --min-api 26 --lib "$JAR" --output out $(find out/cls -name '*.class')
           (cd out && zip -q a.apk classes.dex)
           "$BT/zipalign" -f 4 out/a.apk out/b.apk
-          keytool -genkeypair -keystore out/k.jks -storepass micarrera -keypass micarrera -alias k -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Mi carrera"
+          echo MIIJ6gIBAzCCCZQGCSqGSIb3DQEHAaCCCYUEggmBMIIJfTCCBaQGCSqGSIb3DQEHAaCCBZUEggWRMIIFjTCCBYkGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUMMCsEFE98gD1y7CInImckWSicTbXBq9IoAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQC9ODAY2V5HGs1on2ygLJfwSCBNAWL7zzKZt/dM++z/irQUnXLwJiHv3GUWmUMIgfngOn6PV4F2qayQffE/uwgPdvJ0wnVwKCorcItRfVVXURgE1JgtlKD3SCc+cyg48iMqAUEerLVbQvTNUfPsnYjblMMtEIOGZZMKBVB0ceJAOG7IdeR6NjNSQ0y3OAVN0UdiLw71Rk36Qakbd37so54VaJbdCq0x16a0AZVg0PaEo9vfiu6B91u9OPkRgED7I1rNqi7UqQc01t/57oKBowR3b0jB2piRJXNIHZPWKgWgR7PQlJJ+rGu2DKzdp2U3lTPV1HCn7AIAzUEhie5P1rwlD9Urpg90G3PiI8jpzsQLKE1ab84Al+p+sdEvlvKJZJRse1NHIdSgV6GcrGrcOjjCwa7HOXhDf3P6uCf436zmkhOLLFu4lh2Q/r2hME5+jHB/R5DmXaKuOMgG/XLxzDlhbdGxLH3tL0Gd9MFwt6X+JV9pa4win5JHQvNaO1husA6oL8N7/A+3hbcJ56haVlQ4CKSl//eNK6LxWKetXsXwiigTaSC3idBQ7lxuzccSpUyRn9uKKKL5GAMQVXsQ9p/POmJRrkJsZ7n4UBNlIWqQ0c6WHun+XGhAk6SeD4ocUwmqvzWywtKEKfpkx4EeVYwie1dmiBAazMJot2M0joc6pupU5jKY2fpgQGSA2kenqDzYAMd+ZalvfasukiXHsg3EYRm0QQrvoD+Ij8/Q3Kf9p+l8SbqUsXyBQBjN4anmiVk0ZZvdKhdSi/6CW0iA43GnNGEBH4hNlfOtf6bihjsGO0VPgkbCF1D8UC4TvYOwKY30CL8ZYcsDpGEf5hQ56whSgDIbcBw+t6JffAKM+cYplU5FShMF0FKYF2TDWGSCgbJZgp/ubOc0TeXtMr4H1INkV2H5ApxzKL8+HkB85CfSoZ/v4gbC8RNZ1BpChKM59Xo+mk+5ZQfz9WG96ZtAEXvHrCuEX6EYMLuWM7E+4g7lpMigGq/fYurDwzjngXc9k9oCWZ+22GPFcySCVpvkH2OrQcYuw1hMrmAcqaLO7jAw386iB19u8/W3usup53L5kytUSV+VYYRvUKVyHhSWlEUUJ5pn+pyM4/+qcb8DevpE03QSVwIxEWOsOr2FGx9Tscv2TqqPUJz/WXyI/M9LktuamVTY508O3sMq1Kb4xHH+GCKOgEoQaJLzelLlumBDix43oWehCXfkPhJQ+BIPhc5LGOwyb9OHe4w8P1y15xF2BSdC144HFXF34xxoNAxBnmfuYvApMARYOYHjg2l5GAZWTs0HzGPv/JulPsuQhpChvzV5LoVa1hlRPb0Ey0druckpe3zc7gLNfywIZonnGgneB64ci5yj/DBqA+sUFM/XqghT99DRKh+hrFckTm4XPZr1ECRn9d24yoAZKiWY9yHEVMXJ0vWIj47TR7m6/e0FKbtcQPpGao3x4qGifrv0VdjPKbokXw7OGQwXuKTRmn48h1IVu4d8W+a4Q+pe4aUK7qTid+i0sH2sht0byG9fmHfNR+0AgAvqWL2KY/Sdv94s/+o7qODCEfsHpCHsQzi6k9Uwz7XvaQXSZQxgdQBTl/bDINL74IUYl7TzZNxYJd5nBpqqvpQY0lVvKklZojPIj74MJWGv3j0JsdDwozdS5HAMO3izE2MBEGCSqGSIb3DQEJFDEEHgIAazAhBgkqhkiG9w0BCRUxFAQSVGltZSAxNzk4MzE4NDA0MjIwMIID0QYJKoZIhvcNAQcGoIIDwjCCA74CAQAwggO3BgkqhkiG9w0BBwEwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUMMCsEFFiMOlH4P8X+bHgH6ZFFslHqm+qrAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQYv1dY68sUkL13MqpDNfTBoCCA0B1hLQl0TrJnQV1fdQ89Njs6DyxvulOuK6+AQ4fFbqSnDRnifnpGgBk0tWD1pAMxdWQuqPXNirUmW2vqDF1ZLQCYfgTWp656dLaVCKdjEFjeQZoNNQ+PKp39ESMKCZhPssMt1radlxysHOqI+Hqx9CVjZEvEDMGFWbZYTPTLueNb3tcybHddvyBlUwF0GRJ9a/a8Aull1Qk1G4blmWn5vdQgk3xnaE24KIveHyJvnVUcZDyzbLTEZyeuBY4biGnb5RwbYC8qP3VvZqGYIY/Mq/mpFs1ooigN9SUqhaawP9iFFY9Ejh1rRqxMVRr6M26sv2pVZ1GGBDrPmDVgdLyoJAuTV+ESfF1pCfZ8EZJpCO1M9zD6ZhPVe0gtYRTxFMbD3jgZhhCuKaPCR3d2OtVwBiogKScxxDwwPhkts3EYBX1WLASGW12KBlWbYSV5slsmd4yXItI7HHmnEnMXcRF2OkFbe2FPcDu7PnIrnOevi6QM56dnCkPbvNM8sOIs4Uva1ymP97V2BM5awiFvh9QKHFQp/U17T4Qd/GFYXj1ALE0DVZ5U7CCLlpY4VNLNJ+BpEbJJxQyk2IrpDfV1gKEafm2DlKfxNKkxegz464YSJ3yRmsU0lk1E2WqNNnhF36bjNqq6iRWbz8/SdwudcU7RSj1666xlECMEq9DG9Xbs0p5gKMYfs3cBAHp00mZHdsklTGv4mCNDA+dz4b+X/dnXARccH002b9ctQTAk6TgrPE3CRKQhv4L4H1GoMeSd3vTvf9f2yvBbpHQsM19HpOuMLm1oeE8S6ADL2UAFWgteFRB8liQjxpAEzYRRNulVv6zW5ZUwdfe+PqWoST90pteYVS++3bo7Lrl4fS1tiRJksKUsAPbXwsT56ASoKKJFcJ92a6UZhfDRTon0drtlmPu028tfbHcUYCGymdjeEss5ZVhnAcYvvMMusY4oZOzMoiGbKE5oA9Y6ue/Qn/656BbkKVsvMoFHmkUjw3VI0plX7uK0euThTG480DxTA4tuomPkhsYFO8ea5B47H/mwTc2ruQLxQQUz0WNRbNtgUBS+y2SuwHA81HKN/1Wg/1ROmAQh83eAnHqUGMfx+r0XrmlJE8gME0wMTANBglghkgBZQMEAgEFAAQgwnUpp17tM1cu54tcPf5v6pnHJZA/pUJnu+gcWTxhDeEEFFNeTp0IhZuS4shkUvk6q15SMNQoAgInEA== | base64 -d > out/k.jks
           "$BT/apksigner" sign --ks out/k.jks --ks-pass pass:micarrera --out MiCarrera.apk out/b.apk
           "$BT/apksigner" verify MiCarrera.apk
       - name: Publicar
