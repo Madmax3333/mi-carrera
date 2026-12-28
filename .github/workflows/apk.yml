@@ -1,4 +1,4 @@
-name: APK Mi carrera
+name: APK RACE
 on:
   push:
   workflow_dispatch:
@@ -24,7 +24,7 @@ jobs:
             <uses-permission android:name="android.permission.VIBRATE"/>
             <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
             <uses-feature android:name="android.hardware.location.gps" android:required="true"/>
-            <application android:label="Mi carrera" android:icon="@mipmap/icon" android:allowBackup="true"
+            <application android:label="RACE" android:icon="@mipmap/icon" android:allowBackup="true"
                 android:theme="@android:style/Theme.Material.Light.NoActionBar">
               <activity android:name=".Main" android:exported="true" android:launchMode="singleTask" android:screenOrientation="portrait" android:windowSoftInputMode="adjustPan"
                   android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode">
@@ -532,7 +532,7 @@ jobs:
 
             @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) {
               if (fine()) go();
-              else Svc.msg = "Falta el permiso. Ajustes > Aplicaciones > Mi carrera > Ubicación: permitir y usar ubicación precisa.";
+              else Svc.msg = "Falta el permiso. Ajustes > Aplicaciones > RACE > Ubicación: permitir y usar ubicación precisa.";
             }
 
             @Override public boolean dispatchKeyEvent(KeyEvent e) {
@@ -579,7 +579,7 @@ jobs:
           <html lang="es">
           <head>
           <meta charset="utf-8">
-          <title>Mi carrera</title>
+          <title>RACE</title>
           <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
           <link rel="stylesheet" href="leaflet.css">
           <style>
@@ -1015,4 +1015,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release delete apk -y --cleanup-tag || true
-          gh release create apk MiCarrera.apk --target "$GITHUB_SHA" --title "Mi carrera" --notes "Descarga MiCarrera.apk"
+          gh release create apk MiCarrera.apk --target "$GITHUB_SHA" --title "RACE" --notes "Descarga MiCarrera.apk"
